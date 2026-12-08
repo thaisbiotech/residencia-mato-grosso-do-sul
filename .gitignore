@@ -1,0 +1,8 @@
+.env
+.env.*
+vault-input.json
+*.pdf
+*.xlsx
+*.csv
+*.inspect.ndjson
+node_modules/

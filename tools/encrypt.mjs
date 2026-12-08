@@ -1,0 +1,33 @@
+import {readFile,writeFile,mkdir} from 'node:fs/promises';
+import {randomBytes,pbkdf2Sync,createCipheriv,createDecipheriv,createHash} from 'node:crypto';
+import path from 'node:path';
+import {Script} from 'node:vm';
+const i=process.argv.indexOf('--input');if(i<0||!process.argv[i+1])throw Error('Use --input com o JSON privado local.');
+const input=path.resolve(process.argv[i+1]);
+if(process.stdin.isTTY)process.stdin.setRawMode(true);
+console.log('Ready for encryption JSON on stdin (input is hidden).');
+const line=await new Promise((resolve,reject)=>{let s='';process.stdin.setEncoding('utf8');process.stdin.on('data',c=>{s+=c;if(s.length>2000)reject(Error('Entrada inválida'));if(/[\r\n]/.test(s))resolve(s.trim());});process.stdin.resume();});
+const {password}=JSON.parse(line);if(typeof password!=='string'||password.length<4||password.length>256)throw Error('Senha inválida.');
+const plain=await readFile(input),payload=JSON.parse(plain);
+if(payload.base.length!==9480||payload.annual.length!==10||Object.keys(payload.files).length!==5)throw Error('Conteúdo incompleto');
+const salt=randomBytes(16),iv=randomBytes(12),key=pbkdf2Sync(password,salt,600000,32,'sha256');
+const cipher=createCipheriv('aes-256-gcm',key,iv);const encrypted=Buffer.concat([cipher.update(plain),cipher.final(),cipher.getAuthTag()]);
+const vault={format:'aps-ms-encrypted-v1',iterations:600000,salt:salt.toString('base64'),iv:iv.toString('base64'),ciphertext:encrypted.toString('base64')};
+await mkdir('docs',{recursive:true});await writeFile('docs/vault.json',JSON.stringify(vault));
+// Conferir interoperabilidade, integridade e rejeição de uma senha diferente.
+const d=createDecipheriv('aes-256-gcm',key,iv);d.setAuthTag(encrypted.subarray(-16));
+const restored=Buffer.concat([d.update(encrypted.subarray(0,-16)),d.final()]);
+if(!restored.equals(plain))throw Error('Falha de integridade');
+const material=await crypto.subtle.importKey('raw',new TextEncoder().encode(password),'PBKDF2',false,['deriveKey']);
+const browserKey=await crypto.subtle.deriveKey({name:'PBKDF2',salt,iterations:600000,hash:'SHA-256'},material,{name:'AES-GCM',length:256},false,['decrypt']);
+const browserPlain=await crypto.subtle.decrypt({name:'AES-GCM',iv},browserKey,encrypted);
+if(!Buffer.from(browserPlain).equals(plain))throw Error('Incompatibilidade com Web Crypto');
+new Script((await readFile('docs/index.html','utf8')).match(/<script>([\s\S]*?)<\/script>/)[1]);
+new Script(payload.html.match(/<script\s*>([\s\S]*?)<\/script>/)[1]);
+if(payload.html.includes("fetch('/api/base'")||payload.html.includes('action="/sair"'))throw Error('Rota de servidor restante no portal estático');
+let rejected=false;try{const bad=createDecipheriv('aes-256-gcm',pbkdf2Sync(password+'-invalid',salt,600000,32,'sha256'),iv);bad.setAuthTag(encrypted.subarray(-16));bad.update(encrypted.subarray(0,-16));bad.final();}catch{rejected=true;}
+if(!rejected)throw Error('Senha incorreta aceita indevidamente');
+if((await readFile('docs/index.html','utf8')).includes(password)||(await readFile('docs/vault.json','utf8')).includes(password))throw Error('Senha exposta nos arquivos públicos');
+await writeFile('docs/.nojekyll','');
+console.log(JSON.stringify({encrypted:true,rows:payload.base.length,files:Object.keys(payload.files).length,web_crypto_verified:true,client_scripts_valid:true,wrong_password_rejected:rejected,sha256_encrypted:createHash('sha256').update(encrypted).digest('hex')}));
+process.exit(0);
